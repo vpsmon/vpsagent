@@ -51,6 +51,7 @@ type Client struct {
 	metricsURL     string
 	liveURL        string
 	controlURL     string
+	appsURL        string
 	token          string
 	interval       time.Duration
 	httpClient     *http.Client
@@ -82,6 +83,8 @@ func New(config Config) (*Client, error) {
 	liveURL := endpoint.String()
 	endpoint.Path = basePath + "/v1/agent/control"
 	controlURL := endpoint.String()
+	endpoint.Path = basePath + "/v1/agent/apps"
+	appsURL := endpoint.String()
 	endpoint.Path = basePath + "/v1/metrics"
 	if config.Interval <= 0 {
 		config.Interval = DefaultInterval
@@ -95,7 +98,7 @@ func New(config Config) (*Client, error) {
 		thresholds = map[string]float64{"cpu": config.SnapshotThreshold, "memory": config.SnapshotThreshold, "disk": config.SnapshotThreshold}
 	}
 	return &Client{
-		metricsURL: endpoint.String(), liveURL: liveURL, controlURL: controlURL, token: config.Token, interval: config.Interval,
+		metricsURL: endpoint.String(), liveURL: liveURL, controlURL: controlURL, appsURL: appsURL, token: config.Token, interval: config.Interval,
 		httpClient: cloudHTTPClient(10 * time.Second), logger: log.Default(),
 		snapshots: config.EnableSnapshots || config.FollowCloudCaptures, followCloud: config.FollowCloudCaptures && !config.EnableSnapshots,
 		snapshotActive: map[string]bool{}, thresholds: thresholds,
