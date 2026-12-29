@@ -9,6 +9,11 @@ import (
 )
 
 func NotifyReady() error {
+	return Notify("READY=1\nSTATUS=Fresh host metrics collected; telemetry transport started")
+}
+
+// Notify sends a state to systemd when it asked for one.
+func Notify(state string) error {
 	address := os.Getenv("NOTIFY_SOCKET")
 	if address == "" {
 		return nil
@@ -21,6 +26,6 @@ func NotifyReady() error {
 	if err := conn.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
 		return err
 	}
-	_, err = conn.Write([]byte("READY=1\nSTATUS=Fresh host metrics collected; telemetry transport started"))
+	_, err = conn.Write([]byte(state))
 	return err
 }

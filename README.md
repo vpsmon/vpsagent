@@ -139,9 +139,47 @@ namespace, confirms a failed Cloud connection still reaches notify readiness,
 confirms a process that never sends READY rolls back, and cleans up its units.
 Release CI runs this test on its Ubuntu systemd host with `sudo`.
 
+## App monitoring
+
+Off by default, and in preparation: the agent does not send apps to Cloud yet.
+This part reads which containers and systemd services run on the server:
+
+```bash
+sudo /opt/vpsagent/vpsagent enable-apps
+sudo /opt/vpsagent/vpsagent disable-apps
+```
+
+A new install can turn it on with `install.sh --enable-apps`.
+
+The agent has no privileges and cannot open Docker's socket. Adding it to the
+`docker` group would make it equal to root, so a separate root service,
+`vpsagent-apps.service`, reads for it. That service has no network access, no
+capabilities and a read-only file system. It listens on
+`/run/vpsagent-apps/apps.sock`, which only root and the `vpsagent` group can open,
+and answers three requests:
+
+- `/v1/apps`: name, image, state, health, CPU, memory, restarts and published ports
+  of containers and services.
+- `/v1/events?after=N`: starts, stops, deploys, crashes and health changes. It
+  remembers the last 500.
+- `/v1/logs?event=ID`: the last lines written before a crash, an out-of-memory kill
+  or a failed health check, at most 50 lines and 8 KiB. Values that look like secrets
+  are removed. This recognizes common patterns, not every secret.
+
+The agent cannot name a container, service, path, command or Docker request, and
+the service changes nothing on the server. It does not return environment
+variables, commands or container labels other than Compose and Swarm names.
+Docker's socket itself gives full control, so the code that uses it is kept small:
+`internal/apphelper` here and `apps` in vpsmonlib.
+
+An agent update or rollback restarts the service with the program then installed.
+`remove.sh` removes it. Diagnostics: `journalctl -u vpsagent-apps.service`.
+
+`scripts/test-apps.sh` tests all of this on a disposable systemd host.
+
 ## Coordinated library releases
 
-The agent uses the published `vpsmonlib v0.0.9` module. For future shared-library
+The agent uses the published `vpsmonlib v0.0.11` module. For future shared-library
 changes, publish the matching library release before updating the agent's module
 version and checksums.
 For unpublished local changes, use a temporary Go workspace containing both

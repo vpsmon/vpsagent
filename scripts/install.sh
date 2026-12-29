@@ -12,9 +12,10 @@ CLOUD_URL=
 SETUP_TOKEN=
 ALLOW_INSECURE_LOCAL=false
 ENABLE_REMOTE_UPDATES=false
+ENABLE_APPS=false
 
 usage() {
-  echo 'Usage: install.sh [--cloud-url URL] [--setup-token TOKEN] [--allow-insecure-local] [--enable-remote-updates]' >&2
+  echo 'Usage: install.sh [--cloud-url URL] [--setup-token TOKEN] [--allow-insecure-local] [--enable-remote-updates] [--enable-apps]' >&2
   exit 2
 }
 
@@ -23,8 +24,9 @@ while [[ $# -gt 0 ]]; do
     --cloud-url) [[ $# -ge 2 ]] || usage; CLOUD_URL=$2; shift 2 ;;
     --setup-token) [[ $# -ge 2 ]] || usage; SETUP_TOKEN=$2; shift 2 ;;
     --enable-remote-updates) ENABLE_REMOTE_UPDATES=true; shift ;;
+    --enable-apps) ENABLE_APPS=true; shift ;;
     --allow-insecure-local) ALLOW_INSECURE_LOCAL=true; shift ;;
-    -h|--help) echo 'Usage: install.sh [--cloud-url URL] [--setup-token TOKEN] [--allow-insecure-local] [--enable-remote-updates]'; exit 0 ;;
+    -h|--help) echo 'Usage: install.sh [--cloud-url URL] [--setup-token TOKEN] [--allow-insecure-local] [--enable-remote-updates] [--enable-apps]'; exit 0 ;;
     *) usage ;;
   esac
 done
@@ -241,6 +243,11 @@ systemctl is-active --quiet "$APP_NAME" || {
 }
 if [[ $ENABLE_REMOTE_UPDATES == true ]]; then
   "$REMOTE_DIR/$APP_NAME" enable-remote-updates
+fi
+if [[ $ENABLE_APPS == true ]]; then
+  # The agent already works. Do not report a failed install over this.
+  "$REMOTE_DIR/$APP_NAME" enable-apps ||
+    echo "App monitoring could not be turned on. Retry with: sudo $REMOTE_DIR/$APP_NAME enable-apps" >&2
 fi
 echo 'vpsagent installed and connected to VPSmon Cloud.'
 echo "Status: systemctl status $APP_NAME"

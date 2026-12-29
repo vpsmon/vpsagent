@@ -1,0 +1,44 @@
+[Unit]
+Description=Read containers and services for the VPSmon agent
+Documentation=https://github.com/vpsmon/vpsagent#app-monitoring
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=root
+Group=vpsagent
+ExecStart=/opt/vpsagent/vpsagent apps-helper
+# The helper exits by itself when an update replaces its program.
+Restart=always
+RestartSec=5
+RuntimeDirectory=vpsagent-apps
+RuntimeDirectoryMode=0750
+UMask=0117
+Environment=GOMEMLIMIT=40MiB
+CapabilityBoundingSet=
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateNetwork=true
+PrivateTmp=true
+ProtectControlGroups=true
+ProtectHome=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+MemoryHigh=64M
+MemoryMax=96M
+CPUQuota=20%
+TasksMax=64
+Nice=10
+IOWeight=10
+OOMScoreAdjust=500
+
+[Install]
+WantedBy=multi-user.target

@@ -29,6 +29,12 @@ jobs:
         run: |
           go test -c -o /tmp/vpsagent-update.test ./internal/update
           sudo env VPSAGENT_SYSTEMD_TEST=1 /tmp/vpsagent-update.test -test.run '^TestSystemdUpdateAndRollback$'
+      - name: App monitoring on real systemd and Docker
+        run: |
+          for version in v0.0.1 v0.0.2; do
+            CGO_ENABLED=0 go build -ldflags "-X github.com/vpsmon/vpsagent/internal/update.Version=$version" -o "/tmp/$version" ./cmd/vpsagent
+          done
+          sudo bash scripts/test-apps.sh /tmp/v0.0.1 /tmp/v0.0.2
       - name: Race test
         run: go test -race ./...
       - name: Test script architecture detection
