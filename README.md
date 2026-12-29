@@ -141,8 +141,9 @@ Release CI runs this test on its Ubuntu systemd host with `sudo`.
 
 ## App monitoring
 
-Off by default, and in preparation: the agent does not send apps to Cloud yet.
-This part reads which containers and systemd services run on the server:
+Off by default. When on, the agent tells Cloud every minute which containers and
+systemd services run on the server, and within seconds when a container crashes. Turn it on
+or off on the server:
 
 ```bash
 sudo /opt/vpsagent/vpsagent enable-apps
@@ -150,6 +151,10 @@ sudo /opt/vpsagent/vpsagent disable-apps
 ```
 
 A new install can turn it on with `install.sh --enable-apps`.
+
+Log lines are sent only while the workspace allows crash logs in Cloud. App uploads are
+separate from metrics: when they fail, metrics continue. While app monitoring is off,
+the agent tells Cloud only that, once an hour.
 
 The agent has no privileges and cannot open Docker's socket. Adding it to the
 `docker` group would make it equal to root, so a separate root service,

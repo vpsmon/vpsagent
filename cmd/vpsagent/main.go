@@ -137,6 +137,7 @@ normal:
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	client.StartControl(ctx, update.Version)
+	client.StartApps(ctx)
 	// Incident captures measure processes on demand at a threshold crossing,
 	// so the periodic collector does not scan them.
 	metrics.StartCollectorWithOptions(metrics.Options{Containers: snapshots})
