@@ -28,6 +28,13 @@ const (
 	maxEventsPerUpload = 50
 	maxPortsPerApp     = 100
 
+	// Failures are sent at once, but a crash loop only often enough to be noticed.
+	urgentPerApp = 3
+	urgentWindow = 10 * time.Minute
+
+	logBudget   = 5 * time.Second // Per step, so that slow logs do not hold back crashes.
+	maxLogTries = 6
+
 	crashLogsHeader = "X-Vpscloud-Crash-Logs"
 	appsDisabled    = "disabled"
 )
@@ -50,7 +57,7 @@ type appEvent struct {
 	apps.Event
 	LogTail string `json:"log_tail,omitempty"`
 
-	logAsked bool
+	logTries int // maxLogTries once there is an answer.
 }
 
 func (e appEvent) failure() bool {
@@ -76,6 +83,8 @@ type appsUploader struct {
 	lastSent     time.Time
 	nextAttempt  time.Time
 	failures     int
+	urgent       map[string][]time.Time // When failures of an app were sent at once.
+	accepted     bool                   // Cloud knows apps.
 	helperFailed bool
 	stopped      bool
 }
@@ -102,17 +111,13 @@ func (u *appsUploader) step(ctx context.Context, now time.Time) {
 		u.helperError(ctx, now, err)
 		return
 	}
-	if !u.sentOff.IsZero() {
+	if !u.missingSince.IsZero() && now.Sub(u.missingSince) >= appsOffAfter {
 		// It was just turned on. Send the first list now, and ask about logs again.
-		u.lastSent, u.answered, u.crashLogs = time.Time{}, false, false
+		u.lastSent, u.nextAttempt = time.Time{}, time.Time{}
+		u.forgetPermission()
 	}
 	u.missingSince, u.sentOff = time.Time{}, time.Time{}
-	if u.helperFailed {
-		u.helperFailed = false
-		u.client.logger.Print("vpsagent: reading apps again")
-	}
-	urgent := len(u.queue) >= maxEventsPerUpload || u.answered && slices.ContainsFunc(u.queue, appEvent.failure)
-	if now.Before(u.nextAttempt) || !urgent && !u.lastSent.IsZero() && now.Sub(u.lastSent) < appsInterval {
+	if now.Before(u.nextAttempt) || !u.due(now) {
 		return
 	}
 	snapshot, err := u.helper.Apps(ctx)
@@ -120,11 +125,58 @@ func (u *appsUploader) step(ctx context.Context, now time.Time) {
 		u.helperError(ctx, now, err)
 		return
 	}
+	if u.helperFailed {
+		u.helperFailed = false
+		u.client.logger.Print("vpsagent: reading apps again")
+	}
 	upload := appsUpload{Sources: snapshot.Sources, Apps: boundedApps(snapshot.Apps)}
 	if u.answered { // Until then it is unknown whether logs may be sent with them.
-		upload.Events = slices.Clone(u.queue[:min(len(u.queue), maxEventsPerUpload)])
+		for _, event := range u.queue {
+			// Cloud ignores what happened to an app it does not know. The next list has it.
+			early := !event.failure() && event.At.After(snapshot.At) && !slices.ContainsFunc(snapshot.Apps, func(app apps.App) bool { return app.Key == event.Key })
+			if !early && !u.waitsForLog(event) && len(upload.Events) < maxEventsPerUpload {
+				upload.Events = append(upload.Events, event)
+			}
+		}
 	}
 	u.send(ctx, now, upload)
+}
+
+// due reports whether it is time for the next list, or something happened that should
+// not wait for it.
+func (u *appsUploader) due(now time.Time) bool {
+	if u.lastSent.IsZero() || now.Sub(u.lastSent) >= appsInterval {
+		return true
+	}
+	if !u.answered {
+		return false
+	}
+	for key, times := range u.urgent {
+		if times = slices.DeleteFunc(times, func(at time.Time) bool { return now.Sub(at) >= urgentWindow }); len(times) == 0 {
+			delete(u.urgent, key)
+		} else {
+			u.urgent[key] = times
+		}
+	}
+	return slices.ContainsFunc(u.queue, func(event appEvent) bool {
+		return event.failure() && !u.waitsForLog(event) && len(u.urgent[event.Key]) < urgentPerApp
+	})
+}
+
+func (u *appsUploader) waitsForLog(event appEvent) bool {
+	return u.crashLogs && event.failure() && event.logTries < maxLogTries
+}
+
+// forgetPermission stops sending logs until Cloud allows them again.
+func (u *appsUploader) forgetPermission() {
+	u.answered, u.crashLogs = false, false
+	u.dropLogs()
+}
+
+func (u *appsUploader) dropLogs() {
+	for i := range u.queue {
+		u.queue[i].LogTail, u.queue[i].logTries = "", 0
+	}
 }
 
 // collect moves new events from the helper to the queue.
@@ -156,15 +208,17 @@ func (u *appsUploader) collect(ctx context.Context) error {
 		oldest := max(0, slices.IndexFunc(u.queue, func(e appEvent) bool { return !e.failure() }))
 		u.queue = slices.Delete(u.queue, oldest, oldest+1)
 	}
-	for i := range u.queue {
+	for i, started := 0, time.Now(); i < len(u.queue) && time.Since(started) < logBudget; i++ {
 		event := &u.queue[i]
-		switch {
-		case !u.crashLogs:
-			event.LogTail = "" // It may have been turned off since.
-		case event.failure() && !event.logAsked:
-			event.logAsked = true
-			event.LogTail, _ = u.helper.Log(ctx, event.ID) // The event counts without it.
+		if !u.waitsForLog(*event) {
+			continue
 		}
+		text, err := u.helper.Log(ctx, event.ID)
+		if errors.Is(err, apphelper.ErrBusy) {
+			event.logTries++
+			continue
+		}
+		event.LogTail, event.logTries = text, maxLogTries // The event counts without it.
 	}
 	return nil
 }
@@ -195,7 +249,7 @@ func (u *appsUploader) helperError(ctx context.Context, now time.Time, err error
 }
 
 func (u *appsUploader) send(ctx context.Context, now time.Time, upload appsUpload) bool {
-	upload.Version, upload.SentAt = 1, now.UTC()
+	upload.Version, upload.SentAt = 1, time.Now().UTC()
 	payload, sent, err := encodeApps(upload)
 	if err != nil {
 		u.client.logger.Printf("vpsagent: apps upload: %v", err)
@@ -208,8 +262,11 @@ func (u *appsUploader) send(ctx context.Context, now time.Time, upload appsUploa
 			u.client.logger.Print("vpsagent: apps uploads recovered")
 		}
 		u.failures, u.nextAttempt, u.lastSent = 0, time.Time{}, now
-		u.answered, u.crashLogs = true, crashLogs
-		u.queue = u.queue[sent:]
+		u.answered, u.accepted, u.crashLogs = true, true, crashLogs
+		if !crashLogs {
+			u.dropLogs()
+		}
+		u.sent(now, upload.Events[:sent])
 		return true
 	}
 	if ctx.Err() != nil {
@@ -224,20 +281,37 @@ func (u *appsUploader) send(ctx context.Context, now time.Time, upload appsUploa
 	case status.statusCode == http.StatusUnauthorized || status.statusCode == http.StatusForbidden:
 		u.stopped = true // The metrics loop says why.
 		return false
-	case status.statusCode == http.StatusNotFound:
+	case status.statusCode == http.StatusNotFound && !u.accepted:
 		// This Cloud does not know apps, or not for this workspace. That is normal.
 		u.failures, u.nextAttempt = 0, now.Add(appsUnsupported)
 		return false
-	case sampleRejected(err):
-		// The same events would be refused again.
-		u.queue = u.queue[sent:]
-		delay = max(delay, appsInterval)
+	case status.statusCode == http.StatusNotFound || status.statusCode == http.StatusPaymentRequired:
+		u.forgetPermission()
 	}
 	if u.failures == 1 {
 		u.client.logger.Printf("vpsagent: apps upload failed: %v", err)
 	}
 	u.nextAttempt = now.Add(delay)
 	return false
+}
+
+// sent removes accepted events from the queue.
+func (u *appsUploader) sent(now time.Time, events []appEvent) {
+	failed := map[string]bool{}
+	for _, event := range events {
+		if event.failure() {
+			failed[event.Key] = true
+		}
+	}
+	for key := range failed {
+		if u.urgent == nil {
+			u.urgent = map[string][]time.Time{}
+		}
+		u.urgent[key] = append(u.urgent[key], now)
+	}
+	u.queue = slices.DeleteFunc(u.queue, func(queued appEvent) bool {
+		return slices.ContainsFunc(events, func(event appEvent) bool { return event.ID == queued.ID })
+	})
 }
 
 func (u *appsUploader) post(ctx context.Context, payload []byte) (crashLogs bool, err error) {
@@ -283,7 +357,7 @@ func boundedApps(list []apps.App) []apps.App {
 }
 
 // encodeApps fits an upload into Cloud's limit and returns how many events it kept.
-// Log lines go first, then the newest events, which follow in the next upload.
+// Log lines go first, then ports, then the newest events, which follow in the next upload.
 func encodeApps(upload appsUpload) (payload []byte, events int, err error) {
 	for {
 		payload, err = json.Marshal(upload)
@@ -294,12 +368,12 @@ func encodeApps(upload appsUpload) (payload []byte, events int, err error) {
 		switch {
 		case logged >= 0:
 			upload.Events[logged].LogTail = ""
-		case len(upload.Events) > 0:
-			upload.Events = upload.Events[:len(upload.Events)-1]
 		case slices.ContainsFunc(upload.Apps, func(app apps.App) bool { return len(app.Ports) > 0 }):
 			for i := range upload.Apps {
 				upload.Apps[i].Ports = nil
 			}
+		case len(upload.Events) > 0:
+			upload.Events = upload.Events[:len(upload.Events)-1]
 		default:
 			return nil, 0, fmt.Errorf("%d apps exceed Cloud's limit", len(upload.Apps))
 		}
