@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	assets "github.com/vpsmon/vpsagent"
@@ -156,6 +157,9 @@ normal:
 
 // runAppsHelper is the main process of vpsagent-apps.service.
 func runAppsHelper() error {
+	if os.Getenv("NOTIFY_SOCKET") == "" {
+		return errors.New("systemd starts this; turn it on with 'sudo vpsagent enable-apps'")
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithCancel(ctx)

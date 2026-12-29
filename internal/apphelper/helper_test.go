@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,7 +24,7 @@ import (
 type fakeDocker struct {
 	down   atomic.Bool
 	events chan apps.Event
-	logged atomic.Value
+	reads  atomic.Int32
 }
 
 func (f *fakeDocker) Apps(context.Context) ([]apps.App, error) {
@@ -45,11 +46,14 @@ func (f *fakeDocker) Watch(ctx context.Context, since time.Time, report func(app
 }
 
 func (f *fakeDocker) Logs(_ context.Context, id string) (string, error) {
-	f.logged.Store(id)
-	return "panic: out of coffee", nil
+	return fmt.Sprintf("read %d of %s", f.reads.Add(1), id), nil
 }
 
-type fakeServices struct{ busy atomic.Bool }
+type fakeServices struct {
+	busy    atomic.Bool
+	crashes atomic.Int32
+	loop    bool // Report another crash on every call.
+}
 
 func (f *fakeServices) call() func() {
 	if !f.busy.CompareAndSwap(false, true) {
@@ -66,11 +70,16 @@ func (f *fakeServices) Services(context.Context) ([]apps.App, error) {
 
 func (f *fakeServices) Events(context.Context) ([]apps.Event, error) {
 	defer f.call()()
-	return []apps.Event{{ID: "unit-1", Key: "systemd:nginx.service", Type: apps.EventCrashed, Unit: "nginx.service"}}, nil
+	n := f.crashes.Add(1)
+	if n > 1 && !f.loop {
+		return nil, nil
+	}
+	return []apps.Event{{ID: fmt.Sprint("unit-", n), At: time.Now(), Key: "systemd:nginx.service", Type: apps.EventCrashed, Unit: "nginx.service"}}, nil
 }
 
 func (f *fakeServices) Logs(context.Context, string) (string, error) {
 	defer f.call()()
+	time.Sleep(5 * time.Millisecond)
 	return "bind failed", nil
 }
 
@@ -81,7 +90,9 @@ type running struct {
 	stop   func() error
 }
 
-func start(t *testing.T) *running {
+func start(t *testing.T) *running { return startWith(t, &fakeServices{}) }
+
+func startWith(t *testing.T, services *fakeServices) *running {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "apps") // Socket paths are short.
 	if err != nil {
@@ -89,7 +100,7 @@ func start(t *testing.T) *running {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	r := &running{socket: filepath.Join(dir, "apps.sock"), docker: &fakeDocker{events: make(chan apps.Event)}}
-	h := newHelper(r.docker, &fakeServices{})
+	h := newHelper(r.docker, services)
 	h.logger = log.New(io.Discard, "", 0)
 	h.snapshotInterval, h.journalInterval, h.retryDelay = 5*time.Millisecond, 5*time.Millisecond, 5*time.Millisecond
 	ctx, cancel := context.WithCancel(t.Context())
@@ -158,7 +169,7 @@ func TestEventsArePagedAndForgotten(t *testing.T) {
 	})
 	const total = keptEvents + 50
 	for i := range total {
-		event := apps.Event{ID: fmt.Sprint("e", i), Key: "container:web", Type: apps.EventStarted}
+		event := apps.Event{ID: fmt.Sprint("e", i), At: time.Now(), Key: "container:web", Type: apps.EventStarted}
 		r.docker.events <- event
 		r.docker.events <- event // Repeated after a reconnect.
 	}
@@ -196,12 +207,14 @@ func TestLogsOnlyForAKnownFailure(t *testing.T) {
 		return r.get(t, "/v1/logs?event=unit-1", &got) == 200 && got.Text == "bind failed"
 	})
 	id := strings.Repeat("ab", 32)
-	r.docker.events <- apps.Event{ID: "ok", Type: apps.EventStarted, ContainerID: id}
-	r.docker.events <- apps.Event{ID: "crash", Type: apps.EventCrashed, ContainerID: id}
+	r.docker.events <- apps.Event{ID: "ok", At: time.Now(), Type: apps.EventStarted, ContainerID: id}
+	r.docker.events <- apps.Event{ID: "crash", At: time.Now(), Type: apps.EventCrashed, ContainerID: id}
 	var got Log
 	eventually(t, "the container crash", func() bool { return r.get(t, "/v1/logs?event=crash", &got) == 200 })
-	if got.Text != "panic: out of coffee" || r.docker.logged.Load() != id {
-		t.Fatal(got, r.docker.logged.Load())
+	// Asking again must not show what the app wrote since.
+	r.get(t, "/v1/logs?event=crash", &got)
+	if got.Text != "read 1 of "+id {
+		t.Fatal(got)
 	}
 	for _, path := range []string{"/v1/logs?event=ok", "/v1/logs?event=" + id, "/v1/logs?event=", "/v1/logs", "/v1/logs?event=../../etc/passwd", "/containers/json", "/"} {
 		if status := r.get(t, path, nil); status != http.StatusNotFound {
@@ -218,6 +231,61 @@ func TestLogsOnlyForAKnownFailure(t *testing.T) {
 	}
 	if status := r.get(t, "/v1/events?after=-1", nil); status != http.StatusBadRequest {
 		t.Error("bad position: ", status)
+	}
+}
+
+func TestOldFailuresLoseTheirLogs(t *testing.T) {
+	r := start(t)
+	defer r.stop()
+	for i := range keptLogs + 5 {
+		r.docker.events <- apps.Event{ID: fmt.Sprint("c", i), At: time.Now(), Type: apps.EventCrashed, ContainerID: "id"}
+		eventually(t, "the log", func() bool { return r.get(t, fmt.Sprintf("/v1/logs?event=c%d", i), nil) == 200 })
+	}
+	if status := r.get(t, "/v1/logs?event=c0", nil); status != http.StatusNotFound {
+		t.Fatal(status)
+	}
+}
+
+// The systemd reader is not safe for two calls at once. The fake panics on that.
+func TestLogsAreNotReadDuringAnotherSystemdCall(t *testing.T) {
+	services := &fakeServices{loop: true}
+	r := startWith(t, services)
+	defer r.stop()
+	eventually(t, "many crashes", func() bool { return services.crashes.Load() > 100 })
+}
+
+func TestEventsFromBeforeTheHelperStartedAreNotReported(t *testing.T) {
+	r := start(t)
+	defer r.stop()
+	r.docker.events <- apps.Event{ID: "old", At: time.Now().Add(-restartOverlap - time.Minute), Type: apps.EventStopped}
+	r.docker.events <- apps.Event{ID: "new", At: time.Now(), Type: apps.EventStarted}
+	eventually(t, "the new event", func() bool {
+		var got Events
+		r.get(t, "/v1/events?after=0", &got)
+		return slices.ContainsFunc(got.Events, func(event Event) bool {
+			if event.ID == "old" {
+				t.Fatal("reported an old event")
+			}
+			return event.ID == "new"
+		})
+	})
+}
+
+func TestOnlyAFewClientsAtOnce(t *testing.T) {
+	r := start(t)
+	defer r.stop()
+	for range maxConnections {
+		conn, err := net.Dial("unix", r.socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+	}
+	time.Sleep(50 * time.Millisecond) // Until the helper accepted them.
+	r.client.Timeout = time.Second
+	if res, err := r.client.Get("http://apps/v1/apps"); err == nil {
+		res.Body.Close()
+		t.Fatal("one client too many was served")
 	}
 }
 
