@@ -34,6 +34,8 @@ if [[ $ASSUME_YES != true ]]; then
   [[ $choice == [Yy] ]] || { echo 'Aborted.'; exit 0; }
 fi
 systemctl disable --now vpsagent-update.path vpsagent-update.service vpsagent-recover.service 2>/dev/null || true
+systemctl disable --now vpsagent-apps.service 2>/dev/null || true
+rm -f /etc/systemd/system/vpsagent-apps.service
 rm -f /etc/systemd/system/vpsagent.service.d/remote-updates.conf
 rm -f /etc/systemd/system/vpsagent.service.d/recovery.conf
  rmdir /etc/systemd/system/vpsagent.service.d 2>/dev/null || true

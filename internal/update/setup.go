@@ -283,6 +283,9 @@ func UpdateLatest(ctx context.Context) error {
 	if err := refreshRemoteUpdates(ctx); err != nil {
 		return err
 	}
+	if err := refreshApps(ctx); err != nil {
+		return err
+	}
 	unlock, err := acquireUpdateLock(ctx, ControlDir)
 	if err != nil {
 		return err

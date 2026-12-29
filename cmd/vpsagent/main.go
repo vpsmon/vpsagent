@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/vpsmon/vpsagent/internal/apphelper"
 	"github.com/vpsmon/vpsagent/internal/cloud"
 	"github.com/vpsmon/vpsagent/internal/service"
 	"github.com/vpsmon/vpsmonlib/metrics"
@@ -65,6 +66,12 @@ func main() {
 			log.Fatal("unknown helper")
 		}
 	}
+	if len(os.Args) == 2 && os.Args[1] == "apps-helper" {
+		if err := runAppsHelper(); err != nil {
+			log.Fatalf("vpsagent apps: %v", err)
+		}
+		return
+	}
 	if len(os.Args) == 2 {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
@@ -80,6 +87,10 @@ func main() {
 			err = update.Enable(ctx)
 		case "disable-remote-updates":
 			err = update.Disable(ctx)
+		case "enable-apps":
+			err = update.EnableApps(ctx)
+		case "disable-apps":
+			err = update.DisableApps(ctx)
 		case "update":
 			err = update.UpdateLatest(ctx)
 		case "apply-update":
@@ -141,6 +152,25 @@ normal:
 		}
 	}()
 	<-ctx.Done()
+}
+
+// runAppsHelper is the main process of vpsagent-apps.service.
+func runAppsHelper() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if executable, err := os.Executable(); err == nil {
+		go func() {
+			apphelper.WaitUntilReplaced(ctx, "/proc/self/exe", executable, 5*time.Second)
+			cancel()
+		}()
+	}
+	return apphelper.New().Run(ctx, apphelper.SocketPath, func() {
+		if err := service.Notify("READY=1\nSTATUS=Reading containers and services"); err != nil {
+			log.Printf("vpsagent apps: unable to report readiness: %v", err)
+		}
+	})
 }
 
 func connect(args []string) {
