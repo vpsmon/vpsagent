@@ -37,10 +37,11 @@ const (
 	journalInterval  = 5 * time.Second
 	retryDelay       = 5 * time.Second
 	keptLogs         = 20
+	keptLogsPerApp   = 3 // So that one crash loop does not push out the others.
 	logWait          = 15 * time.Second
 
-	// Docker repeats what happened while an update restarted the helper. Events keep
-	// their ID, so the agent recognizes one it already has. Reading starts earlier
+	// What happened while an update restarted the helper is read again. Events keep
+	// their ID, so the agent recognizes one it already has. For Docker, reading starts earlier
 	// than that: an exit is only a crash when no stop signal came before it.
 	restartOverlap = 15 * time.Second
 	stopSignals    = 10 * time.Minute
@@ -92,7 +93,7 @@ type dockerSource interface {
 type serviceSource interface {
 	Services(context.Context) ([]apps.App, error)
 	Events(context.Context) ([]apps.Event, error)
-	Logs(context.Context, string) (string, error)
+	Logs(context.Context, string, time.Time) (string, error)
 }
 
 type Helper struct {
@@ -121,7 +122,9 @@ type Helper struct {
 }
 
 func New() *Helper {
-	return newHelper(stoppableDocker{apps.NewDocker(apps.DefaultDockerSocket)}, apps.NewSystemd())
+	services := apps.NewSystemd()
+	services.StartAt(time.Now().Add(-restartOverlap))
+	return newHelper(apps.NewDocker(apps.DefaultDockerSocket), services)
 }
 
 func newHelper(docker dockerSource, services serviceSource) *Helper {
@@ -234,9 +237,11 @@ func (h *Helper) watchDocker(ctx context.Context) {
 		var err error
 		started := time.Now()
 		since, err = h.docker.Watch(ctx, since, func(event apps.Event) {
-			if !event.At.Before(oldest) {
-				h.add(event)
+			// Old events come right away. Do not hide new ones when the clock is set back.
+			if time.Since(started) < time.Minute && event.At.Before(oldest) {
+				return
 			}
+			h.add(event)
 		})
 		if ctx.Err() != nil {
 			return
@@ -254,6 +259,11 @@ func (h *Helper) watchDocker(ctx context.Context) {
 }
 
 func (h *Helper) followServices(ctx context.Context) {
+	// Events are reported only for services that are known. How a service that ended
+	// earlier is shown depends on its events, so nothing is stored yet.
+	h.systemd.Lock()
+	h.services.Services(ctx)
+	h.systemd.Unlock()
 	var snapshot time.Time
 	for {
 		// In this order: how a service ended decides what its state means.
@@ -294,19 +304,40 @@ func (h *Helper) add(event apps.Event) {
 	added := Event{Seq: h.seq, Event: event}
 	h.events = append(h.events, added)
 	if explains(event.Type) {
-		entry := &failureLog{event: added, done: make(chan struct{})}
-		select {
-		case h.unread <- entry:
-			h.logs = append(h.logs, entry)
-			if len(h.logs) > keptLogs {
-				h.logs = slices.Delete(h.logs, 0, 1)
-			}
-		default: // Too many failures at once. Their logs are not worth the load.
-		}
+		h.keepLog(added)
 	}
 	if extra := len(h.events) - keptEvents; extra > 0 {
 		h.events = slices.Delete(h.events, 0, extra)
 	}
+}
+
+// keepLog has the log of a failure read, unless one of the same app is still waiting:
+// a crash loop can bring several failures at once.
+func (h *Helper) keepLog(event Event) {
+	var same []int
+	for i, entry := range h.logs {
+		if entry.event.Key != event.Key {
+			continue
+		}
+		same = append(same, i)
+		select {
+		case <-entry.done:
+		default:
+			return
+		}
+	}
+	entry := &failureLog{event: event, done: make(chan struct{})}
+	select {
+	case h.unread <- entry:
+	default: // Too many apps fail at once. Their logs are not worth the load.
+		return
+	}
+	if len(same) >= keptLogsPerApp {
+		h.logs = slices.Delete(h.logs, same[0], same[0]+1)
+	} else if len(h.logs) >= keptLogs {
+		h.logs = slices.Delete(h.logs, 0, 1)
+	}
+	h.logs = append(h.logs, entry)
 }
 
 func (h *Helper) readLogs(ctx context.Context) {
@@ -319,7 +350,7 @@ func (h *Helper) readLogs(ctx context.Context) {
 				entry.text, entry.err = h.docker.Logs(ctx, entry.event.ContainerID)
 			} else {
 				h.systemd.Lock()
-				entry.text, entry.err = h.services.Logs(ctx, entry.event.Unit)
+				entry.text, entry.err = h.services.Logs(ctx, entry.event.Unit, entry.event.At)
 				h.systemd.Unlock()
 			}
 			if entry.err != nil && ctx.Err() == nil {
