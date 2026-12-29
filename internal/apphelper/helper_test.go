@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -157,6 +158,26 @@ func TestSnapshotDropsWhatABrokenSourceSaid(t *testing.T) {
 	})
 	if len(got.Apps) != 1 || got.Apps[0].Name != "nginx" || got.Sources["systemd"] != SourceOK {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// What started after a list was read is missing from it, so its time is from before.
+func TestTheSnapshotIsAsOldAsItsOldestPart(t *testing.T) {
+	h := newHelper(&fakeDocker{}, &fakeServices{})
+	old, recent := time.Now().Add(-time.Minute).UTC(), time.Now().UTC()
+	h.containersAt, h.unitsAt = old, recent
+	at := func(docker, systemd string) time.Time {
+		h.sources = map[string]string{"docker": docker, "systemd": systemd}
+		response := httptest.NewRecorder()
+		h.handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/v1/apps", nil))
+		var got Snapshot
+		if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.At
+	}
+	if !at(SourceOK, SourceOK).Equal(old) || !at(SourceUnavailable, SourceOK).Equal(recent) || !at(SourceOK, SourceUnavailable).Equal(old) {
+		t.Fatal("wrong time")
 	}
 }
 
