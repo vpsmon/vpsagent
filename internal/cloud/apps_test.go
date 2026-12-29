@@ -28,6 +28,7 @@ type fakeHelper struct {
 	appsErr  error
 	logErr   error
 	logTime  time.Duration
+	stuck    string // The log that never comes.
 	at       time.Time
 }
 
@@ -41,9 +42,17 @@ func (f *fakeHelper) Events(_ context.Context, after uint64) (apphelper.Events, 
 	return apphelper.Events{Instance: f.instance, Events: f.events[first:last], More: last < len(f.events)}, f.err
 }
 
-func (f *fakeHelper) Log(_ context.Context, id string) (string, error) {
+func (f *fakeHelper) Log(ctx context.Context, id string) (string, error) {
 	f.logged = append(f.logged, id)
-	time.Sleep(f.logTime)
+	wait := f.logTime
+	if id == f.stuck {
+		wait = time.Minute
+	}
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-time.After(wait):
+	}
 	return "log of " + id, errors.Join(f.err, f.logErr)
 }
 
@@ -218,6 +227,35 @@ func TestACrashLoopIsNotSentEveryFewSeconds(t *testing.T) {
 	f.fake.addFor("container:api", apps.EventCrashed, "api")
 	if got := eventIDs(f.pass(appsPollInterval)); !slices.Contains(got, "api") {
 		t.Fatal(got)
+	}
+}
+
+func TestCrashesUnderNewNamesAreNotSentEveryFewSeconds(t *testing.T) {
+	f := newAppsFixture(t)
+	f.pass(time.Minute)
+	uploads := 0
+	for i := range 720 { // An hour of "docker run --rm" in a loop.
+		f.fake.addFor(fmt.Sprint("container:quirky_", i), apps.EventCrashed, fmt.Sprint("c", i))
+		uploads += len(f.pass(appsPollInterval))
+	}
+	if uploads > 60+7*urgentInAll {
+		t.Fatalf("%d uploads in an hour", uploads)
+	}
+}
+
+func TestAStuckLogDoesNotHoldBackAnotherCrash(t *testing.T) {
+	f := newAppsFixture(t)
+	f.logs = "1"
+	f.pass(time.Minute)
+	f.fake.stuck = "stuck"
+	f.fake.addFor("container:a", apps.EventCrashed, "stuck")
+	f.fake.addFor("container:b", apps.EventCrashed, "b")
+	started := time.Now()
+	if got := f.pass(appsPollInterval); fmt.Sprint(eventIDs(got)) != "[b]" || time.Since(started) > logBudget {
+		t.Fatal(eventIDs(got), time.Since(started))
+	}
+	if got := f.pass(time.Minute); fmt.Sprint(eventIDs(got)) != "[stuck]" {
+		t.Fatal(eventIDs(got))
 	}
 }
 

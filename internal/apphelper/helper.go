@@ -50,10 +50,11 @@ const (
 // Snapshot is the answer to /v1/apps.
 type Snapshot struct {
 	// Instance changes when the helper restarts, which also restarts Seq.
-	Instance string            `json:"instance"`
-	At       time.Time         `json:"at"`
-	Sources  map[string]string `json:"sources"`
-	Apps     []apps.App        `json:"apps"`
+	Instance string `json:"instance"`
+	// At is when the older of the two sources was read.
+	At      time.Time         `json:"at"`
+	Sources map[string]string `json:"sources"`
+	Apps    []apps.App        `json:"apps"`
 }
 
 type Event struct {
@@ -113,12 +114,13 @@ type Helper struct {
 	mu         sync.Mutex
 	containers []apps.App
 	units      []apps.App
-	at         time.Time
-	sources    map[string]string
-	events     []Event
-	seq        uint64
-	logs       []*failureLog // Newest last.
-	unread     chan *failureLog
+	// When reading each of them began. What happened later may be missing from it.
+	containersAt, unitsAt time.Time
+	sources               map[string]string
+	events                []Event
+	seq                   uint64
+	logs                  []*failureLog // Newest last.
+	unread                chan *failureLog
 }
 
 func New() *Helper {
@@ -206,13 +208,14 @@ func (h *Helper) setSource(name string, err error) {
 func (h *Helper) followContainers(ctx context.Context) {
 	known := sync.OnceFunc(func() { close(h.dockerKnown) })
 	for {
+		began := time.Now().UTC()
 		containers, err := h.docker.Apps(ctx)
 		if ctx.Err() != nil {
 			return
 		}
 		if err == nil {
 			h.mu.Lock()
-			h.containers, h.at = containers, time.Now().UTC()
+			h.containers, h.containersAt = containers, began
 			h.mu.Unlock()
 			known()
 		}
@@ -276,12 +279,13 @@ func (h *Helper) followServices(ctx context.Context) {
 		if ctx.Err() == nil && err == nil && time.Since(snapshot) >= h.snapshotInterval {
 			var units []apps.App
 			h.systemd.Lock()
+			began := time.Now()
 			units, err = h.services.Services(ctx)
 			h.systemd.Unlock()
 			if err == nil {
-				snapshot = time.Now()
+				snapshot = began
 				h.mu.Lock()
-				h.units, h.at = units, snapshot.UTC()
+				h.units, h.unitsAt = units, began.UTC()
 				h.mu.Unlock()
 			}
 		}
@@ -365,13 +369,16 @@ func (h *Helper) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/apps", func(w http.ResponseWriter, _ *http.Request) {
 		h.mu.Lock()
-		answer := Snapshot{Instance: h.instance, At: h.at, Sources: maps.Clone(h.sources), Apps: []apps.App{}}
+		answer := Snapshot{Instance: h.instance, Sources: maps.Clone(h.sources), Apps: []apps.App{}}
 		// Do not present what a broken source said earlier as current.
 		if answer.Sources["docker"] == SourceOK {
-			answer.Apps = append(answer.Apps, h.containers...)
+			answer.Apps, answer.At = append(answer.Apps, h.containers...), h.containersAt
 		}
 		if answer.Sources["systemd"] == SourceOK {
 			answer.Apps = append(answer.Apps, h.units...)
+			if answer.At.IsZero() || h.unitsAt.Before(answer.At) {
+				answer.At = h.unitsAt
+			}
 		}
 		h.mu.Unlock()
 		if len(answer.Sources) < 2 {

@@ -29,10 +29,13 @@ const (
 	maxPortsPerApp     = 100
 
 	// Failures are sent at once, but a crash loop only often enough to be noticed.
+	// Containers without a fixed name are a new app each time, hence the second limit.
 	urgentPerApp = 3
+	urgentInAll  = 10
 	urgentWindow = 10 * time.Minute
 
 	logBudget   = 5 * time.Second // Per step, so that slow logs do not hold back crashes.
+	logCall     = 2 * time.Second // So that one slow log does not use it all.
 	maxLogTries = 6
 
 	crashLogsHeader = "X-Vpscloud-Crash-Logs"
@@ -83,7 +86,8 @@ type appsUploader struct {
 	lastSent     time.Time
 	nextAttempt  time.Time
 	failures     int
-	urgent       map[string][]time.Time // When failures of an app were sent at once.
+	urgent       map[string][]time.Time // When failures of an app were sent.
+	urgentAll    []time.Time            // When any were, between two regular uploads.
 	accepted     bool                   // Cloud knows apps.
 	helperFailed bool
 	stopped      bool
@@ -151,8 +155,12 @@ func (u *appsUploader) due(now time.Time) bool {
 	if !u.answered {
 		return false
 	}
+	old := func(at time.Time) bool { return now.Sub(at) >= urgentWindow }
+	if u.urgentAll = slices.DeleteFunc(u.urgentAll, old); len(u.urgentAll) >= urgentInAll {
+		return false
+	}
 	for key, times := range u.urgent {
-		if times = slices.DeleteFunc(times, func(at time.Time) bool { return now.Sub(at) >= urgentWindow }); len(times) == 0 {
+		if times = slices.DeleteFunc(times, old); len(times) == 0 {
 			delete(u.urgent, key)
 		} else {
 			u.urgent[key] = times
@@ -213,8 +221,10 @@ func (u *appsUploader) collect(ctx context.Context) error {
 		if !u.waitsForLog(*event) {
 			continue
 		}
-		text, err := u.helper.Log(ctx, event.ID)
-		if errors.Is(err, apphelper.ErrBusy) {
+		call, cancel := context.WithTimeout(ctx, logCall)
+		text, err := u.helper.Log(call, event.ID)
+		cancel()
+		if errors.Is(err, apphelper.ErrBusy) || errors.Is(err, context.DeadlineExceeded) {
 			event.logTries++
 			continue
 		}
@@ -260,6 +270,9 @@ func (u *appsUploader) send(ctx context.Context, now time.Time, upload appsUploa
 	if err == nil {
 		if u.failures > 0 {
 			u.client.logger.Print("vpsagent: apps uploads recovered")
+		}
+		if now.Sub(u.lastSent) < appsInterval {
+			u.urgentAll = append(u.urgentAll, now)
 		}
 		u.failures, u.nextAttempt, u.lastSent = 0, time.Time{}, now
 		u.answered, u.accepted, u.crashLogs = true, true, crashLogs
