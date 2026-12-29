@@ -95,7 +95,7 @@ pid=$(main_pid)
 
 if [[ -S /run/docker.sock || -S /var/run/docker.sock ]] && command -v docker >/dev/null; then
   echo '== Docker'
-  ask /v1/apps | grep -q '"docker":"ok"' || fail 'Docker is not read'
+  wait_for 'Docker to be read' bash -c "runuser -u vpsagent -- curl -sS --unix-socket $SOCKET http://apps/v1/apps | grep -q '\"docker\":\"ok\"'"
   # An image needs no download when it is only a shell from this host's cache.
   if docker image inspect busybox >/dev/null 2>&1 || docker pull -q busybox >/dev/null 2>&1; then
     docker run --rm -d --name vpsagent-apps-test busybox sh -c 'echo kaboom; sleep 2; exit 4' >/dev/null
@@ -135,12 +135,12 @@ if [[ -S /run/docker.sock || -S /var/run/docker.sock ]] && command -v docker >/d
     answer=$(ask /v1/apps)
     systemctl start docker.service
     docker rm -f vpsagent-apps-test vpsagent-apps-slow >/dev/null
-    [[ $state != active && $after == "$before" ]] || fail 'it started Docker again'
+    [[ $state != active && $after == "$before" ]] || fail 'Docker was started again, by the service or by another program that uses its socket'
     wait_for 'Docker again' bash -c "runuser -u vpsagent -- curl -sS --unix-socket $SOCKET http://apps/v1/apps | grep -q '\"docker\":\"ok\"'"
   fi
 else
   echo '== no Docker'
-  ask /v1/apps | grep -q '"docker":"unavailable"' || fail 'missing Docker is not reported'
+  wait_for 'missing Docker to be reported' bash -c "runuser -u vpsagent -- curl -sS --unix-socket $SOCKET http://apps/v1/apps | grep -q '\"docker\":\"unavailable\"'"
 fi
 
 echo '== bad requests'
