@@ -34,7 +34,7 @@ crashed() { ask '/v1/events?after=0' | grep -q '"key":"systemd:vpsagent-apps-tes
 
 cleanup() {
   systemctl disable --now "$UNIT" vpsagent-apps-test.service >/dev/null 2>&1 || true
-  docker rm -f vpsagent-apps-test >/dev/null 2>&1 || true
+  docker rm -f vpsagent-apps-test vpsagent-apps-slow >/dev/null 2>&1 || true
   rm -rf "$DIR" "/etc/systemd/system/$UNIT" /etc/systemd/system/vpsagent-apps-test.service
   systemctl daemon-reload
   systemctl reset-failed vpsagent-apps-test.service >/dev/null 2>&1 || true
@@ -85,6 +85,14 @@ log=$(ask "/v1/logs?event=$id")
 [[ $log == *'cannot open the database'* ]] || fail "log: $log"
 [[ $log != *hunter2* ]] || fail 'the log shows a password'
 
+echo '== a service that crashes while the helper restarts'
+systemctl stop "$UNIT"
+systemctl start vpsagent-apps-test.service
+sleep 3
+systemctl start "$UNIT"
+wait_for 'the missed crash' crashed
+pid=$(main_pid)
+
 if [[ -S /run/docker.sock || -S /var/run/docker.sock ]] && command -v docker >/dev/null; then
   echo '== Docker'
   ask /v1/apps | grep -q '"docker":"ok"' || fail 'Docker is not read'
@@ -114,12 +122,20 @@ if [[ -S /run/docker.sock || -S /var/run/docker.sock ]] && command -v docker >/d
   fi
   if systemctl is-active --quiet docker.socket; then
     echo '== Docker stays stopped'
+    # The first makes the helper look at the container while Docker is stopping. The
+    # second makes that take longer than the time between two snapshots.
+    docker run -d --name vpsagent-apps-test --stop-signal SIGWINCH busybox sh -c 'trap "sleep 3; exit 0" WINCH; while :; do sleep 0.2; done' >/dev/null
+    docker run -d --name vpsagent-apps-slow --stop-timeout 40 busybox sleep infinity >/dev/null
+    sleep 1
+    before=$(systemctl show -p ActiveEnterTimestampMonotonic --value docker.service)
     systemctl stop docker.service 2>/dev/null
     sleep 15
     state=$(systemctl is-active docker.service || true)
+    after=$(systemctl show -p ActiveEnterTimestampMonotonic --value docker.service)
     answer=$(ask /v1/apps)
     systemctl start docker.service
-    [[ $state != active ]] || fail 'it started Docker again'
+    docker rm -f vpsagent-apps-test vpsagent-apps-slow >/dev/null
+    [[ $state != active && $after == "$before" ]] || fail 'it started Docker again'
     wait_for 'Docker again' bash -c "runuser -u vpsagent -- curl -sS --unix-socket $SOCKET http://apps/v1/apps | grep -q '\"docker\":\"ok\"'"
   fi
 else
@@ -132,6 +148,9 @@ head -c 2000000 /dev/zero | tr '\0' a | runuser -u vpsagent -- curl -s --max-tim
 head -c 50000000 /dev/zero | runuser -u vpsagent -- curl -s --max-time 10 --unix-socket "$SOCKET" --data-binary @- http://apps/v1/apps >/dev/null 2>&1 || true
 [[ $(main_pid) == "$pid" ]] || fail 'it restarted'
 wait_for 'an answer after bad requests' answers
+
+journalctl -u "$UNIT" --no-pager -q | grep -q 'notification message' && fail 'it writes warnings to the journal'
+echo "journal reads and checks used $(($(systemctl show -p CPUUsageNSec --value "$UNIT") / 1000000)) ms of CPU"
 
 echo '== update and rollback'
 replace "$NEW"

@@ -88,10 +88,9 @@ func lockForApps(ctx context.Context) (func(), error) {
 // unit of an older release. The sandboxed remote updater cannot write units; there,
 // the process only notices that its program was replaced.
 func refreshApps(ctx context.Context) error {
-	if _, err := os.Lstat(appsUnitPath); errors.Is(err, os.ErrNotExist) {
+	// Someone may have turned it off with systemctl. Leave it off.
+	if exec.CommandContext(ctx, "systemctl", "is-enabled", "--quiet", appsUnit).Run() != nil {
 		return nil
-	} else if err != nil {
-		return err
 	}
 	if out, err := exec.CommandContext(ctx, filepath.Join(InstallDir, "vpsagent"), "enable-apps").CombinedOutput(); err != nil {
 		return fmt.Errorf("the agent is up to date, but app monitoring was not refreshed: %w: %.500s", err, out)

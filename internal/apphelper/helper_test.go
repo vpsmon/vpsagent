@@ -77,7 +77,7 @@ func (f *fakeServices) Events(context.Context) ([]apps.Event, error) {
 	return []apps.Event{{ID: fmt.Sprint("unit-", n), At: time.Now(), Key: "systemd:nginx.service", Type: apps.EventCrashed, Unit: "nginx.service"}}, nil
 }
 
-func (f *fakeServices) Logs(context.Context, string) (string, error) {
+func (f *fakeServices) Logs(context.Context, string, time.Time) (string, error) {
 	defer f.call()()
 	time.Sleep(5 * time.Millisecond)
 	return "bind failed", nil
@@ -238,10 +238,29 @@ func TestOldFailuresLoseTheirLogs(t *testing.T) {
 	r := start(t)
 	defer r.stop()
 	for i := range keptLogs + 5 {
-		r.docker.events <- apps.Event{ID: fmt.Sprint("c", i), At: time.Now(), Type: apps.EventCrashed, ContainerID: "id"}
+		r.docker.events <- apps.Event{ID: fmt.Sprint("c", i), At: time.Now(), Key: fmt.Sprint("app", i), Type: apps.EventCrashed, ContainerID: "id"}
 		eventually(t, "the log", func() bool { return r.get(t, fmt.Sprintf("/v1/logs?event=c%d", i), nil) == 200 })
 	}
 	if status := r.get(t, "/v1/logs?event=c0", nil); status != http.StatusNotFound {
+		t.Fatal(status)
+	}
+}
+
+func TestACrashLoopDoesNotPushOutOtherLogs(t *testing.T) {
+	r := start(t)
+	defer r.stop()
+	crash := func(id, key string) {
+		r.docker.events <- apps.Event{ID: id, At: time.Now(), Key: key, Type: apps.EventCrashed, ContainerID: "id"}
+		eventually(t, "the log", func() bool { return r.get(t, "/v1/logs?event="+id, nil) == 200 })
+	}
+	crash("other", "other")
+	for i := range keptLogs * 2 {
+		crash(fmt.Sprint("loop", i), "loop")
+	}
+	if status := r.get(t, "/v1/logs?event=other", nil); status != 200 {
+		t.Fatal(status)
+	}
+	if status := r.get(t, "/v1/logs?event=loop0", nil); status != http.StatusNotFound {
 		t.Fatal(status)
 	}
 }
