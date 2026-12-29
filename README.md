@@ -184,7 +184,7 @@ file. After remote updates, run `enable-apps` again to get a newer one.
 
 ## Coordinated library releases
 
-The agent uses the published `vpsmonlib v0.0.11` module. For future shared-library
+The agent uses the published `vpsmonlib v0.0.12` module. For future shared-library
 changes, publish the matching library release before updating the agent's module
 version and checksums.
 For unpublished local changes, use a temporary Go workspace containing both
