@@ -34,6 +34,7 @@ crashed() { ask '/v1/events?after=0' | grep -q '"key":"systemd:vpsagent-apps-tes
 
 cleanup() {
   systemctl disable --now "$UNIT" vpsagent-apps-test.service >/dev/null 2>&1 || true
+  docker rm -f vpsagent-apps-test >/dev/null 2>&1 || true
   rm -rf "$DIR" "/etc/systemd/system/$UNIT" /etc/systemd/system/vpsagent-apps-test.service
   systemctl daemon-reload
   systemctl reset-failed vpsagent-apps-test.service >/dev/null 2>&1 || true
@@ -68,7 +69,8 @@ grep -q '^CapBnd:[[:space:]]*0*$' "/proc/$pid/status" || fail 'it can gain capab
 grep -q '^NoNewPrivs:[[:space:]]*1$' "/proc/$pid/status" || fail 'it can gain privileges'
 nsenter -t "$pid" -m -- touch /etc/vpsagent-apps-test 2>/dev/null && fail 'it can write to /etc'
 nsenter -t "$pid" -m -- touch "$DIR/vpsagent-apps-test" 2>/dev/null && fail 'it can write to its program'
-[[ $(nsenter -t "$pid" -n -- ls /sys/class/net 2>/dev/null | wc -l) -le 1 || $(nsenter -t "$pid" -n -- cat /proc/net/dev | wc -l) -le 3 ]] || fail 'it has a network'
+[[ $(readlink "/proc/$pid/ns/net") != "$(readlink /proc/1/ns/net)" ]] || fail 'it has a network'
+[[ $(nsenter -t "$pid" -n -- cat /proc/net/dev | grep -c :) == 1 ]] || fail 'it has more than a loopback interface'
 
 echo '== a service that crashes'
 cat >/etc/systemd/system/vpsagent-apps-test.service <<'EOF'
@@ -90,6 +92,35 @@ if [[ -S /run/docker.sock || -S /var/run/docker.sock ]] && command -v docker >/d
   if docker image inspect busybox >/dev/null 2>&1 || docker pull -q busybox >/dev/null 2>&1; then
     docker run --rm -d --name vpsagent-apps-test busybox sh -c 'echo kaboom; sleep 2; exit 4' >/dev/null
     wait_for 'the container crash' bash -c "runuser -u vpsagent -- curl -sS --unix-socket $SOCKET 'http://apps/v1/events?after=0' | grep -q '\"exit_code\":4'"
+
+    echo '== the log of a container that restarted and kept writing'
+    docker run -d --restart=always --name vpsagent-apps-test busybox sh -c 'if [ -e /ran ]; then while :; do echo working; sleep 0.02; done; fi; touch /ran; echo kaboom; sleep 1; exit 6' >/dev/null
+    wait_for 'the second container crash' bash -c "runuser -u vpsagent -- curl -sS --unix-socket $SOCKET 'http://apps/v1/events?after=0' | grep -q '\"exit_code\":6'"
+    sleep 5
+    docker rm -f vpsagent-apps-test >/dev/null
+    id=$(ask '/v1/events?after=0' | grep -o '{[^{}]*"exit_code":6[^{}]*}' | grep -o '"id":"[^"]*"' | head -1 | cut -d'"' -f4)
+    log=$(ask "/v1/logs?event=$id")
+    [[ $log == *kaboom* ]] || fail "the reason is not in the log: $log"
+
+    echo '== a slow stop stays a stop after a restart of the helper'
+    docker run -d --name vpsagent-apps-test busybox sh -c 'trap "sleep 6; exit 143" TERM; while :; do sleep 0.2; done' >/dev/null
+    sleep 1
+    docker stop -t 20 vpsagent-apps-test >/dev/null
+    systemctl restart "$UNIT"
+    wait_for 'the stop' bash -c "runuser -u vpsagent -- curl -sS --unix-socket $SOCKET 'http://apps/v1/events?after=0' | grep -q '\"exit_code\":143'"
+    ask '/v1/events?after=0' | grep -o '{[^{}]*"exit_code":143[^{}]*}' | grep -q '"type":"stopped"' || fail "$(ask '/v1/events?after=0')"
+    docker rm -f vpsagent-apps-test >/dev/null
+    pid=$(main_pid)
+  fi
+  if systemctl is-active --quiet docker.socket; then
+    echo '== Docker stays stopped'
+    systemctl stop docker.service 2>/dev/null
+    sleep 15
+    state=$(systemctl is-active docker.service || true)
+    answer=$(ask /v1/apps)
+    systemctl start docker.service
+    [[ $state != active ]] || fail 'it started Docker again'
+    wait_for 'Docker again' bash -c "runuser -u vpsagent -- curl -sS --unix-socket $SOCKET http://apps/v1/apps | grep -q '\"docker\":\"ok\"'"
   fi
 else
   echo '== no Docker'

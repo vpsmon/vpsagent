@@ -162,17 +162,22 @@ and answers three requests:
   of containers and services.
 - `/v1/events?after=N`: starts, stops, deploys, crashes and health changes. It
   remembers the last 500.
-- `/v1/logs?event=ID`: the last lines written before a crash, an out-of-memory kill
-  or a failed health check, at most 50 lines and 8 KiB. Values that look like secrets
-  are removed. This recognizes common patterns, not every secret.
+- `/v1/logs?event=ID`: the end of an app's log, at most 50 lines and 8 KiB, read once
+  right after a crash, an out-of-memory kill or a failed health check. The service
+  keeps the last 20 in memory and never reads the log of an app that works. Values
+  that look like secrets are removed. This recognizes common patterns, not every secret.
 
 The agent cannot name a container, service, path, command or Docker request, and
-the service changes nothing on the server. It does not return environment
+the service changes nothing on the server. It does not start Docker when you have
+stopped it. It does not return environment
 variables, commands or container labels other than Compose and Swarm names.
 Docker's socket itself gives full control, so the code that uses it is kept small:
 `internal/apphelper` here and `apps` in vpsmonlib.
 
 An agent update or rollback restarts the service with the program then installed.
+What happens to a systemd service in those few seconds is not reported; containers
+are caught up on. Only a manual update (`update.sh`) also replaces the service's unit
+file. After remote updates, run `enable-apps` again to get a newer one.
 `remove.sh` removes it. Diagnostics: `journalctl -u vpsagent-apps.service`.
 
 `scripts/test-apps.sh` tests all of this on a disposable systemd host.

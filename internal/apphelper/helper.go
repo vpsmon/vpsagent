@@ -36,9 +36,14 @@ const (
 	snapshotInterval = 30 * time.Second
 	journalInterval  = 5 * time.Second
 	retryDelay       = 5 * time.Second
+	keptLogs         = 20
+	logWait          = 15 * time.Second
+
 	// Docker repeats what happened while an update restarted the helper. Events keep
-	// their ID, so the agent recognizes one it already has.
+	// their ID, so the agent recognizes one it already has. Reading starts earlier
+	// than that: an exit is only a crash when no stop signal came before it.
 	restartOverlap = 15 * time.Second
+	stopSignals    = 10 * time.Minute
 )
 
 // Snapshot is the answer to /v1/apps.
@@ -66,6 +71,16 @@ type Events struct {
 // Log is the answer to /v1/logs?event=ID.
 type Log struct {
 	Text string `json:"text"`
+}
+
+// failureLog is what an app wrote before one failure. It is read right away, because
+// an app that restarts soon fills its log with other lines, and because the agent
+// must not be able to follow the log of a working app.
+type failureLog struct {
+	event Event
+	done  chan struct{} // Closed when text and err are set.
+	text  string
+	err   error
 }
 
 type dockerSource interface {
@@ -101,10 +116,12 @@ type Helper struct {
 	sources    map[string]string
 	events     []Event
 	seq        uint64
+	logs       []*failureLog // Newest last.
+	unread     chan *failureLog
 }
 
 func New() *Helper {
-	return newHelper(apps.NewDocker(apps.DefaultDockerSocket), apps.NewSystemd())
+	return newHelper(stoppableDocker{apps.NewDocker(apps.DefaultDockerSocket)}, apps.NewSystemd())
 }
 
 func newHelper(docker dockerSource, services serviceSource) *Helper {
@@ -113,7 +130,7 @@ func newHelper(docker dockerSource, services serviceSource) *Helper {
 	return &Helper{
 		docker: docker, services: services, logger: log.Default(), instance: hex.EncodeToString(id),
 		snapshotInterval: snapshotInterval, journalInterval: journalInterval, retryDelay: retryDelay,
-		dockerKnown: make(chan struct{}), sources: map[string]string{},
+		dockerKnown: make(chan struct{}), sources: map[string]string{}, unread: make(chan *failureLog, keptLogs),
 	}
 }
 
@@ -132,9 +149,10 @@ func (h *Helper) Run(ctx context.Context, socket string, ready func()) error {
 	workers.Go(func() { h.watchDocker(ctx) })
 	workers.Go(func() { h.followContainers(ctx) })
 	workers.Go(func() { h.followServices(ctx) })
+	workers.Go(func() { h.readLogs(ctx) })
 	server := &http.Server{
 		Handler: h.handler(), ErrorLog: h.logger, MaxHeaderBytes: 4 << 10,
-		ReadTimeout: 5 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,
+		ReadTimeout: 5 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 10 * time.Second,
 	}
 	workers.Go(func() {
 		<-ctx.Done()
@@ -205,7 +223,8 @@ func (h *Helper) followContainers(ctx context.Context) {
 // watchDocker waits until it is known what is running, so that the first deploy is
 // recognized as one.
 func (h *Helper) watchDocker(ctx context.Context) {
-	since := time.Now().Add(-restartOverlap)
+	oldest := time.Now().Add(-restartOverlap)
+	since := oldest.Add(-stopSignals)
 	select {
 	case <-ctx.Done():
 		return
@@ -214,7 +233,11 @@ func (h *Helper) watchDocker(ctx context.Context) {
 	for failed := false; ; {
 		var err error
 		started := time.Now()
-		since, err = h.docker.Watch(ctx, since, h.add)
+		since, err = h.docker.Watch(ctx, since, func(event apps.Event) {
+			if !event.At.Before(oldest) {
+				h.add(event)
+			}
+		})
 		if ctx.Err() != nil {
 			return
 		}
@@ -268,9 +291,42 @@ func (h *Helper) add(event apps.Event) {
 		return // Docker repeats some when the connection is made again.
 	}
 	h.seq++
-	h.events = append(h.events, Event{Seq: h.seq, Event: event})
+	added := Event{Seq: h.seq, Event: event}
+	h.events = append(h.events, added)
+	if explains(event.Type) {
+		entry := &failureLog{event: added, done: make(chan struct{})}
+		select {
+		case h.unread <- entry:
+			h.logs = append(h.logs, entry)
+			if len(h.logs) > keptLogs {
+				h.logs = slices.Delete(h.logs, 0, 1)
+			}
+		default: // Too many failures at once. Their logs are not worth the load.
+		}
+	}
 	if extra := len(h.events) - keptEvents; extra > 0 {
 		h.events = slices.Delete(h.events, 0, extra)
+	}
+}
+
+func (h *Helper) readLogs(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case entry := <-h.unread:
+			if entry.event.ContainerID != "" {
+				entry.text, entry.err = h.docker.Logs(ctx, entry.event.ContainerID)
+			} else {
+				h.systemd.Lock()
+				entry.text, entry.err = h.services.Logs(ctx, entry.event.Unit)
+				h.systemd.Unlock()
+			}
+			if entry.err != nil && ctx.Err() == nil {
+				h.logger.Printf("vpsagent apps: log of %s: %v", entry.event.Key, entry.err)
+			}
+			close(entry.done)
+		}
 	}
 }
 
@@ -310,35 +366,32 @@ func (h *Helper) handler() http.Handler {
 		h.mu.Unlock()
 		answerJSON(w, answer)
 	})
-	// Logs can only be asked for through an event that is still remembered. The
-	// container or service to read is never named by the agent.
+	// Only what was read when an app failed. The agent never names what to read.
 	mux.HandleFunc("GET /v1/logs", func(w http.ResponseWriter, r *http.Request) {
 		id := r.URL.Query().Get("event")
 		h.mu.Lock()
-		index := slices.IndexFunc(h.events, func(event Event) bool { return event.ID == id })
-		var event Event
+		index := slices.IndexFunc(h.logs, func(entry *failureLog) bool { return entry.event.ID == id })
+		var entry *failureLog
 		if index >= 0 {
-			event = h.events[index]
+			entry = h.logs[index]
 		}
 		h.mu.Unlock()
-		var text string
-		var err error
-		switch {
-		case index < 0 || !explains(event.Type):
-			http.Error(w, "no such event", http.StatusNotFound)
-			return
-		case event.ContainerID != "":
-			text, err = h.docker.Logs(r.Context(), event.ContainerID)
-		default:
-			h.systemd.Lock()
-			text, err = h.services.Logs(r.Context(), event.Unit)
-			h.systemd.Unlock()
-		}
-		if err != nil {
-			http.Error(w, "log unavailable", http.StatusBadGateway)
+		if entry == nil {
+			http.Error(w, "no log for this event", http.StatusNotFound)
 			return
 		}
-		answerJSON(w, Log{Text: text})
+		ctx, cancel := context.WithTimeout(r.Context(), logWait)
+		defer cancel()
+		select {
+		case <-ctx.Done():
+			http.Error(w, "still reading the log", http.StatusServiceUnavailable)
+		case <-entry.done:
+			if entry.err != nil {
+				http.Error(w, "log unavailable", http.StatusBadGateway)
+				return
+			}
+			answerJSON(w, Log{Text: entry.text})
+		}
 	})
 	return mux
 }

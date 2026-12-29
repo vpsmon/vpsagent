@@ -283,9 +283,6 @@ func UpdateLatest(ctx context.Context) error {
 	if err := refreshRemoteUpdates(ctx); err != nil {
 		return err
 	}
-	if err := refreshApps(ctx); err != nil {
-		return err
-	}
 	unlock, err := acquireUpdateLock(ctx, ControlDir)
 	if err != nil {
 		return err
@@ -305,12 +302,15 @@ func UpdateLatest(ctx context.Context) error {
 	}
 	if !Newer(target, current) {
 		if target == current {
-			return nil
+			return runAfterUnlock(unlock, func() error { return refreshApps(ctx) })
 		}
 		return fmt.Errorf("latest release %s is older than installed %s", target, current)
 	}
 	r := Request{ID: fmt.Sprintf("upd_manual_%d", time.Now().UnixNano()), TargetVersion: target, ExpiresAt: time.Now().Add(10 * time.Minute)}
-	return e.applyLocked(ctx, r)
+	if err := e.applyLocked(ctx, r); err != nil {
+		return err
+	}
+	return runAfterUnlock(unlock, func() error { return refreshApps(ctx) })
 }
 
 // installRecovery installs a stable copy of the current authenticated updater
