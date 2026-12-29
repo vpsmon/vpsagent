@@ -25,10 +25,14 @@ type fakeHelper struct {
 	events   []apphelper.Event
 	apps     []apps.App
 	logged   []string
+	appsErr  error
+	logErr   error
+	logTime  time.Duration
+	at       time.Time
 }
 
 func (f *fakeHelper) Apps(context.Context) (apphelper.Snapshot, error) {
-	return apphelper.Snapshot{Instance: f.instance, Sources: map[string]string{"docker": "ok", "systemd": "ok"}, Apps: f.apps}, f.err
+	return apphelper.Snapshot{Instance: f.instance, At: f.at, Sources: map[string]string{"docker": "ok", "systemd": "ok"}, Apps: f.apps}, errors.Join(f.err, f.appsErr)
 }
 
 func (f *fakeHelper) Events(_ context.Context, after uint64) (apphelper.Events, error) {
@@ -39,12 +43,15 @@ func (f *fakeHelper) Events(_ context.Context, after uint64) (apphelper.Events, 
 
 func (f *fakeHelper) Log(_ context.Context, id string) (string, error) {
 	f.logged = append(f.logged, id)
-	return "log of " + id, f.err
+	time.Sleep(f.logTime)
+	return "log of " + id, errors.Join(f.err, f.logErr)
 }
 
-func (f *fakeHelper) add(kind string, ids ...string) {
+func (f *fakeHelper) add(kind string, ids ...string) { f.addFor("container:web", kind, ids...) }
+
+func (f *fakeHelper) addFor(key, kind string, ids ...string) {
 	for _, id := range ids {
-		f.events = append(f.events, apphelper.Event{Seq: uint64(len(f.events) + 1), Event: apps.Event{ID: id, Key: "container:web", Type: kind}})
+		f.events = append(f.events, apphelper.Event{Seq: uint64(len(f.events) + 1), Event: apps.Event{ID: id, Key: key, Type: kind}})
 	}
 }
 
@@ -170,11 +177,11 @@ func TestAnswersFromCloud(t *testing.T) {
 		retry          string
 		keepsEvents    bool
 	}{
-		{http.StatusNotFound, 1, "", true},
+		{http.StatusNotFound, 12, "", true}, // It knew apps before.
 		{http.StatusPaymentRequired, 6, "", true},
 		{http.StatusTooManyRequests, 6, "300", true},
-		{http.StatusBadRequest, 30, "", false},
-		{http.StatusRequestEntityTooLarge, 30, "", false},
+		{http.StatusBadRequest, 12, "", true},
+		{http.StatusRequestEntityTooLarge, 12, "", true},
 		{http.StatusServiceUnavailable, 10, "", true},
 	} {
 		f := newAppsFixture(t)
@@ -193,6 +200,125 @@ func TestAnswersFromCloud(t *testing.T) {
 	f.status = http.StatusUnauthorized
 	if got := f.pass(time.Hour); len(got) != 1 {
 		t.Errorf("a refused token was sent %d times", len(got))
+	}
+}
+
+func TestACrashLoopIsNotSentEveryFewSeconds(t *testing.T) {
+	f := newAppsFixture(t)
+	f.pass(time.Minute)
+	uploads := 0
+	for i := range 120 { // Ten minutes.
+		f.fake.addFor("systemd:loop.service", apps.EventCrashed, fmt.Sprint("c", i))
+		uploads += len(f.pass(appsPollInterval))
+	}
+	if uploads < 10 || uploads > 14 {
+		t.Fatalf("%d uploads in ten minutes", uploads)
+	}
+	// It must not hide another app's crash.
+	f.fake.addFor("container:api", apps.EventCrashed, "api")
+	if got := eventIDs(f.pass(appsPollInterval)); !slices.Contains(got, "api") {
+		t.Fatal(got)
+	}
+}
+
+func TestLogsStopWhenCloudNoLongerAllowsThem(t *testing.T) {
+	for _, status := range []int{http.StatusPaymentRequired, http.StatusNotFound} {
+		f := newAppsFixture(t)
+		f.logs = "1"
+		f.pass(time.Minute)
+		f.status = status
+		f.fake.add(apps.EventCrashed, "crash")
+		for i, upload := range f.pass(3 * time.Hour) {
+			if i > 0 && len(upload.Events) > 0 { // The first one finds out.
+				t.Fatalf("HTTP %d: %+v", status, upload.Events)
+			}
+		}
+		f.status = http.StatusNoContent
+		got := f.pass(10 * time.Minute)
+		if ids := eventIDs(got); fmt.Sprint(ids) != "[crash]" || got[1].Events[0].LogTail == "" {
+			t.Fatalf("HTTP %d: afterwards %+v", status, got)
+		}
+	}
+	// A short outage is no reason to lose them.
+	f := newAppsFixture(t)
+	f.logs = "1"
+	f.pass(time.Minute)
+	f.status = http.StatusBadGateway
+	f.fake.add(apps.EventCrashed, "crash")
+	f.pass(time.Minute)
+	f.status = http.StatusNoContent
+	if got := f.pass(5 * time.Minute); len(got[0].Events) != 1 || got[0].Events[0].LogTail == "" {
+		t.Fatalf("%+v", got[0])
+	}
+}
+
+func TestSlowLogsDoNotHoldBackCrashes(t *testing.T) {
+	f := newAppsFixture(t)
+	f.logs = "1"
+	f.pass(time.Minute)
+	f.fake.logErr = apphelper.ErrBusy
+	f.fake.add(apps.EventCrashed, "busy")
+	if got := eventIDs(f.pass(2 * appsPollInterval)); len(got) != 0 {
+		t.Fatal("Cloud would ignore the log that comes later")
+	}
+	f.fake.logErr = nil
+	if got := f.pass(appsPollInterval); len(got) != 1 || got[0].Events[0].LogTail != "log of busy" {
+		t.Fatalf("%+v", got)
+	}
+	f.fake.logErr = apphelper.ErrBusy
+	f.fake.addFor("container:api", apps.EventCrashed, "never")
+	if got := f.pass(time.Minute); fmt.Sprint(eventIDs(got)) != "[never]" {
+		t.Fatalf("%+v", got)
+	}
+
+	f.fake.logErr, f.fake.logTime = nil, 1500*time.Millisecond
+	for i := range 8 {
+		f.fake.addFor(fmt.Sprint("container:c", i), apps.EventCrashed, fmt.Sprint("slow", i))
+	}
+	started := time.Now()
+	got := f.pass(appsPollInterval)
+	if took := time.Since(started); took > logBudget+3*time.Second || len(eventIDs(got)) != 4 || time.Since(got[0].SentAt) > time.Second {
+		t.Fatalf("%s for %v, sent_at %s", took, eventIDs(got), got[0].SentAt)
+	}
+}
+
+func TestEventsOfANewAppWaitForItsList(t *testing.T) {
+	f := newAppsFixture(t)
+	f.pass(time.Minute)
+	f.fake.at = time.Now()
+	f.fake.events = append(f.fake.events, apphelper.Event{Seq: 1, Event: apps.Event{ID: "new", Key: "container:new", Type: apps.EventStarted, At: f.fake.at.Add(time.Second)}})
+	if got := eventIDs(f.pass(2 * time.Minute)); len(got) != 0 {
+		t.Fatal("Cloud ignores this one: ", got)
+	}
+	f.fake.at, f.fake.apps = f.fake.at.Add(30*time.Second), append(f.fake.apps, apps.App{Key: "container:new", Kind: apps.KindContainer, Name: "new"})
+	if got := eventIDs(f.pass(2 * time.Minute)); fmt.Sprint(got) != "[new]" {
+		t.Fatal(got)
+	}
+}
+
+func TestACloudWithoutAppsIsAskedOnceAnHour(t *testing.T) {
+	f := newAppsFixture(t)
+	f.status = http.StatusNotFound
+	if got := f.pass(3 * time.Hour); len(got) != 3 {
+		t.Fatal(len(got))
+	}
+	// Turning monitoring on asks at once.
+	f.fake.err = os.ErrNotExist
+	f.pass(2 * time.Minute)
+	f.fake.err, f.status = nil, http.StatusNoContent
+	if got := f.pass(appsPollInterval); len(got) != 1 {
+		t.Fatal(len(got))
+	}
+}
+
+func TestAHelperThatOnlyKnowsEventsDoesNotFillTheLog(t *testing.T) {
+	f := newAppsFixture(t)
+	var lines strings.Builder
+	f.client.logger = log.New(&lines, "", 0)
+	f.fake.appsErr = errors.New("broken")
+	f.pass(time.Hour)
+	if n := strings.Count(lines.String(), "\n"); n != 1 {
+		t.Fatalf("%d lines", n)
 	}
 }
 
@@ -255,7 +381,7 @@ func TestUploadsStayWithinTheLimit(t *testing.T) {
 		t.Fatal("log lines go first, the oldest before the newest")
 	}
 	upload.Apps = bounded
-	if payload, sent, err = encodeApps(upload); err != nil || len(payload) > maxTelemetryBytes {
+	if payload, sent, err = encodeApps(upload); err != nil || len(payload) > maxTelemetryBytes || sent != maxEventsPerUpload {
 		t.Fatal(err, len(payload), sent)
 	}
 	if json.Unmarshal(payload, &decoded); len(decoded.Apps) != maxAppsPerUpload {

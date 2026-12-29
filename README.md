@@ -152,7 +152,8 @@ sudo /opt/vpsagent/vpsagent disable-apps
 
 A new install can turn it on with `install.sh --enable-apps`.
 
-Log lines are sent only while the workspace allows crash logs in Cloud. App uploads are
+Log lines are sent only while the workspace allows crash logs in Cloud. After you turn
+that off, the next upload can still contain some. App uploads are
 separate from metrics: when they fail, metrics continue. While app monitoring is off,
 the agent tells Cloud only that, once an hour.
 
