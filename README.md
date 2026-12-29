@@ -175,7 +175,8 @@ Docker's socket itself gives full control, so the code that uses it is kept smal
 `internal/apphelper` here and `apps` in vpsmonlib.
 
 An agent update or rollback restarts the service with the program then installed.
-What happened in those few seconds is caught up on. Only a manual update (`update.sh`) also replaces the service's unit
+Crashes in those few seconds are caught up on. Other events of a systemd service that
+ended meanwhile are not. Only a manual update (`update.sh`) also replaces the service's unit
 file. After remote updates, run `enable-apps` again to get a newer one.
 `remove.sh` removes it. Diagnostics: `journalctl -u vpsagent-apps.service`.
 
